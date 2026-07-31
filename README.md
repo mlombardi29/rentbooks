@@ -39,8 +39,9 @@ install.
 4. Your link will be `https://<username>.github.io/<repo>/` within a minute or
    two.
 
-The page loads React and a spreadsheet-reading library from a public CDN, so the
-viewer needs to be online. Everything else is inline in `index.html`.
+Everything — React, the JSX-like templating helper, and the spreadsheet-reading
+library — is inlined directly in `index.html`. There's no CDN dependency and no
+external network call, so it works offline and behind restrictive firewalls.
 
 ---
 
@@ -96,10 +97,9 @@ with a qualified accountant before filing.
 **Phase 1 (this release)** — demo, signup, per-property onboarding, CSV/Excel
 upload + parsing + review + categorization + year-end summaries, all in-browser.
 
-**Phase 2** — storage moves to a **Google Sheet** (via Apps Script) so books
-persist and sync. Adds:
-- Email/password login with password reset (Apps Script sends the email — no
-  third-party service, no cost at this scale).
+**Phase 2** — storage moves to a **secure database** so books persist and sync
+across devices. Adds:
+- Email/password login with password reset.
 - Optional "Sign in with Google" alongside email/password.
 - **Admin view** — see everyone who's signed up, manage accounts, and get a
   digest of any bank/card an account reported that isn't validated yet, so
@@ -112,12 +112,25 @@ behind the existing screens without rewriting them.
 
 ## Architecture notes (for whoever maintains this)
 
-- Single file, no build. UI is React via CDN with `htm` for JSX-like syntax
-  (no Babel, no bundler). Excel reading via SheetJS (CDN).
+- Single file, no build. UI is React (inlined) with `htm` for JSX-like syntax
+  (no Babel, no bundler). Excel reading via SheetJS (inlined).
 - All data access goes through one `Store` object. `demoStore` is in-memory and
-  reseeds on load; `localStore` persists to `localStorage`. A `sheetsStore` will
-  implement the same interface in Phase 2.
+  reseeds on load; `localStore` persists to `localStorage`. A backend-database
+  store will implement the same interface in Phase 2.
 - Parsers live in the `parsers` section: file-type sniffing by magic bytes,
   per-bank format detection, date-format inference, categorization rules, and
   offset-pair detection. This is the part to extend when adding a bank.
 - The T776 line map is in `T776_LINES`, validated against a real 2025 filing.
+- **Cash view vs. tax view**: `propFinancials(p, cash)` is the single place that
+  derives the difference — currently just mortgage principal (real cash out,
+  not a deductible expense). If more cash/tax gaps get modeled (CCA add-back,
+  accrual timing), they belong there too, not scattered per-view.
+- **Mortgage interest/principal split**: a bank statement's mortgage payment
+  line is always principal + interest combined, never one or the other — see
+  `estimateMortgageSplit` / `roughMortgageSplit` / `ytdPrincipalEstimate`. With
+  a mortgage's starting balance, rate, and start date on file (`Property.mortgage`,
+  captured via the property page), the split is a real amortization estimate;
+  without it, a low-confidence rough placeholder is used instead. Either way
+  it's flagged `estimated:true` and surfaced as a caveat in Tax Time — never
+  presented as authoritative. Reconciling against the lender's year-end
+  statement is a real Phase-2 feature, not yet built.
