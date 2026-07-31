@@ -1463,6 +1463,7 @@ function App(){
       ${nav('Tax time','tax')}
       ${nav('Accounts','accounts')}
       ${nav('People','people')}
+      ${session && nav('Admin','admin')}
       <div style=${{marginTop:14,fontSize:11,fontWeight:700,color:C.faint,padding:'0 10px 6px'}}>PROPERTIES</div>
       ${db.properties.filter(p=>!p.archived).map(p=>html`<button key=${p.id} onClick=${()=>{setView('property');setPropId(p.id)}} style=${{display:'flex',alignItems:'center',gap:8,width:'100%',padding:'7px 10px',border:'none',borderRadius:8,fontSize:13,textAlign:'left',background:view==='property'&&propId===p.id?C.greenSoft:'transparent',color:view==='property'&&propId===p.id?C.green:C.mute}}>
         <span style=${{width:7,height:7,borderRadius:99,flex:'none',background:db.transactions.some(t=>t.propertyId===p.id&&t.status==='review')?C.red:C.greenLine}}></span>
@@ -1486,6 +1487,7 @@ function App(){
       ${view==='tax' && html`<${TaxTime} db=${db}/>`}
       ${view==='accounts' && html`<${Accounts} db=${db}/>`}
       ${view==='people' && html`<${People} db=${db}/>`}
+      ${view==='admin' && html`<${Admin} session=${session}/>`}
     </div>
 
     ${upload && html`<${UploadModal} db=${db} onClose=${()=>setUpload(false)} onImport=${handleImport}/>`}
@@ -2082,6 +2084,67 @@ function People({db}){
         <div style=${{fontSize:12.5,color:C.mute,marginTop:2}}>${p.can}</div>
       </div>
       <${Chip} tone=${p.role==='Owner'?'green':p.role==='Bookkeeper'?'blue':'neutral'}>${p.role}</${Chip}>
+    </div>`)}
+  </${Fragment}>`;
+}
+
+/* ============================================================
+   ADMIN  (who's signed up, which bank formats need attention —
+   backed by adminUsers / adminDigest, gated server-side by ADMIN_EMAIL)
+   ============================================================ */
+function Admin({session}){
+  const [state,setState]=useState('loading'); // loading | denied | error | ready
+  const [users,setUsers]=useState([]);
+  const [digest,setDigest]=useState([]);
+
+  useEffect(()=>{
+    let cancelled=false;
+    (async()=>{
+      if(!session){ setState('denied'); return; }
+      try{
+        const [u,d]=await Promise.all([
+          api('adminUsers',{sessionToken:session}),
+          api('adminDigest',{sessionToken:session})
+        ]);
+        if(cancelled) return;
+        if(!u.ok || !d.ok){ setState('denied'); return; }
+        setUsers(u.users||[]); setDigest(d.digest||[]); setState('ready');
+      }catch(ex){ if(!cancelled) setState('error'); }
+    })();
+    return ()=>{cancelled=true;};
+  },[session]);
+
+  if(state==='loading') return html`<div style=${{color:C.faint,fontSize:14}}>Loading admin view…</div>`;
+  if(state==='denied') return html`<div style=${{color:C.mute,fontSize:14}}>This account doesn't have admin access.</div>`;
+  if(state==='error') return html`<div style=${{color:C.red,fontSize:14}}>Could not reach the secure database. Check your connection and try again.</div>`;
+
+  const fmt = d => d ? new Date(d).toLocaleDateString('en-CA',{year:'numeric',month:'short',day:'numeric'}) : '—';
+  const sorted = users.slice().sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt));
+
+  return html`<${Fragment}>
+    <div style=${{fontSize:24,fontWeight:700,marginBottom:4}}>Admin</div>
+    <div style=${{color:C.mute,fontSize:14,marginBottom:20}}>Everyone who's signed up, and which bank or card formats across all accounts still need attention.</div>
+
+    <div style=${{fontSize:15,fontWeight:700,marginBottom:8}}>Signed up (${users.length})</div>
+    ${users.length===0 ? html`<div style=${{color:C.faint,fontSize:14,marginBottom:24}}>No one's signed up yet.</div>` :
+    html`<div style=${{background:'#fff',border:'1px solid '+C.line,borderRadius:12,marginBottom:24,overflow:'hidden'}}>
+      ${sorted.map((u,i)=>html`<div key=${u.email} style=${{display:'flex',alignItems:'center',gap:14,padding:'12px 18px',borderTop:i?'1px solid '+C.line:'none'}}>
+        <div style=${{flex:1}}>
+          <div style=${{fontWeight:600,fontSize:13.5}}>${u.email}</div>
+          <div style=${{fontSize:12,color:C.faint,marginTop:2}}>Joined ${fmt(u.createdAt)} · last signed in ${fmt(u.lastLoginAt)}</div>
+        </div>
+        ${u.booksUpdatedAt ? html`<${Chip} tone="green">Books started</${Chip}>` : html`<${Chip} tone="neutral">No books yet</${Chip}>`}
+      </div>`)}
+    </div>`}
+
+    <div style=${{fontSize:15,fontWeight:700,marginBottom:8}}>Bank formats needing attention (${digest.length})</div>
+    ${digest.length===0 ? html`<div style=${{color:C.faint,fontSize:14}}>Nothing unverified — every account across every user matches a known format.</div>` :
+    digest.map((d,i)=>html`<div key=${i} style=${{display:'flex',alignItems:'center',gap:14,background:'#fff',border:'1px solid '+C.line,borderRadius:12,padding:'14px 18px',marginBottom:10}}>
+      <div style=${{flex:1}}>
+        <div style=${{fontWeight:600}}>${d.institution||'Unknown institution'} — ${d.type==='visa'?'Credit card':d.type||'Unknown type'}</div>
+        <div style=${{fontSize:12.5,color:C.mute}}>${d.count} account${d.count!==1?'s':''} unverified · e.g. ${d.sampleUser}</div>
+      </div>
+      <${Chip} tone="amber">Format unverified</${Chip}>
     </div>`)}
   </${Fragment}>`;
 }

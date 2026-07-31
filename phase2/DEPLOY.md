@@ -55,8 +55,11 @@ show why — a CORS error is the most likely failure mode; paste it to me
 and I'll adjust the request shape.
 
 The admin view (`adminUsers` + `adminDigest` — who's signed up, which bank
-formats need attention) is implemented server-side already but has no
-frontend page yet. That's the next piece.
+formats need attention) is now wired up end to end: sign in with the email
+you set as `ADMIN_EMAIL`, and an **Admin** link appears in the sidebar.
+Anyone else who navigates there just sees "this account doesn't have admin
+access" — the check happens server-side against `ADMIN_EMAIL`, not in the
+frontend.
 
 ## If you change Code.gs
 
