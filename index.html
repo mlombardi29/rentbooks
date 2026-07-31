@@ -800,7 +800,8 @@ function Landing({onDemo, onLogin, onSignup}){
 
   if(mode==='choose') return html`<div style=${wrap}><div style=${box}>
     <div style=${{fontSize:26,fontWeight:700,color:C.green,marginBottom:4}}>📗 Rentbooks</div>
-    <div style=${{color:C.mute,fontSize:14.5,marginBottom:26}}>Simple books for your rental properties.</div>
+    <div style=${{color:C.mute,fontSize:14.5,marginBottom:4}}>Simple books for your rental properties.</div>
+    <div style=${{color:C.faint,fontSize:12.5,marginBottom:22}}>Built for Canadian rental property owners — categories and summaries map to CRA Form T776 / GIFI.</div>
     <${Btn} style=${{width:'100%',padding:'13px',fontSize:15,marginBottom:10}} onClick=${onDemo}>Explore the demo →</${Btn}>
     <div style=${{fontSize:12,color:C.faint,textAlign:'center',marginBottom:18}}>A worked example. Nothing is saved — refresh to reset.</div>
     <div style=${{borderTop:'1px solid '+C.line,margin:'0 -34px 18px'}}></div>
@@ -1222,7 +1223,10 @@ function App(){
     </div>`}
     <!-- sidebar -->
     <div style=${{width:230,background:'#fff',borderRight:'1px solid '+C.line,padding:'16px 12px',display:'flex',flexDirection:'column',position:'sticky',top:0,height:'100vh',marginTop:demo?28:0}}>
-      <div style=${{fontSize:19,fontWeight:700,color:C.green,padding:'4px 8px 14px'}}>📗 Rentbooks</div>
+      <div style=${{padding:'4px 8px 14px'}}>
+        <div style=${{fontSize:19,fontWeight:700,color:C.green}}>📗 Rentbooks</div>
+        <div style=${{fontSize:10.5,fontWeight:600,color:C.faint,letterSpacing:.3,marginTop:1}}>CANADA · T776 / GIFI</div>
+      </div>
       ${nav('Portfolio','portfolio')}
       ${nav('Review','review',reviewCount||null)}
       ${nav('Tax time','tax')}

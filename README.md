@@ -1,8 +1,10 @@
 # Rentbooks
 
-Simple books for rental properties. Upload your bank statements, confirm how
-each transaction should be categorized, and get the exact figures your
-accountant or tax software will ask for at year-end.
+Simple books for rental properties. **Scoped to Canada** — categories, line
+numbers, and summaries map to CRA Form T776 (personal) / GIFI (corporate).
+Not built for or tested against any other country's tax rules. Upload your
+bank statements, confirm how each transaction should be categorized, and get
+the exact figures your accountant or tax software will ask for at year-end.
 
 **This is a demo / MVP.** It runs entirely in the browser with no server. It is
 a bookkeeping aid, **not tax advice** — see the disclaimer below.
