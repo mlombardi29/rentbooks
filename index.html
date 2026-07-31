@@ -875,6 +875,24 @@ function loadLocal(){
 }
 function saveLocal(db){ try{ localStorage.setItem(LS_KEY, JSON.stringify(db)); }catch(e){} }
 
+// ---- secure database (Phase 2): a Google Apps Script Web App, called only as an API —
+// never a page anyone visits directly. See phase2/DEPLOY.md for what this points at.
+const GAS_URL='https://script.google.com/macros/s/AKfycbz8oTkI4BP-voe_tOT5QLpt9_MbY8VEFJNGBuRkq3Duj3-_R8JLQovlmXTGQR_-E9_x/exec';
+const SESSION_KEY='rentbooks.session';
+const PENDING_EMAIL_KEY='rentbooks.pendingEmail';
+async function api(action, payload){
+  const res=await fetch(GAS_URL, {
+    method:'POST',
+    headers:{'Content-Type':'text/plain;charset=utf-8'}, // avoids a CORS preflight against Apps Script
+    body:JSON.stringify({action, ...payload})
+  });
+  return res.json();
+}
+function loadSession(){ try{ return localStorage.getItem(SESSION_KEY)||null; }catch(e){ return null; } }
+function saveSession(token){ try{ token?localStorage.setItem(SESSION_KEY,token):localStorage.removeItem(SESSION_KEY); }catch(e){} }
+function stashPendingEmail(email){ try{ localStorage.setItem(PENDING_EMAIL_KEY, email); }catch(e){} }
+function takePendingEmail(){ try{ const e=localStorage.getItem(PENDING_EMAIL_KEY); localStorage.removeItem(PENDING_EMAIL_KEY); return e||''; }catch(e){ return ''; } }
+
 /* ============================================================
    HELPERS
    ============================================================ */
@@ -918,10 +936,9 @@ function Disclaimer(){
 /* ============================================================
    LANDING  (Log in / Sign up / Demo)
    ============================================================ */
-function Landing({onDemo, onLogin, onSignup}){
-  const [mode,setMode]=useState('choose'); // choose | login | signup
-  const [email,setEmail]=useState(''); const [pw,setPw]=useState(''); const [err,setErr]=useState('');
-  const local=loadLocal();
+function Landing({onDemo, onMagicLink, authError}){
+  const [mode,setMode]=useState(authError?'email':'choose'); // choose | email | sent
+  const [email,setEmail]=useState(''); const [err,setErr]=useState(authError||''); const [busy,setBusy]=useState(false);
 
   const wrap={minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center',padding:20};
   const box={background:'#fff',borderRadius:18,padding:34,width:420,maxWidth:'94vw',boxShadow:'0 20px 60px rgba(25,26,28,.10)'};
@@ -934,33 +951,36 @@ function Landing({onDemo, onLogin, onSignup}){
     <${Btn} style=${{width:'100%',padding:'13px',fontSize:15,marginBottom:10}} onClick=${onDemo}>Explore the demo →</${Btn}>
     <div style=${{fontSize:12,color:C.faint,textAlign:'center',marginBottom:18}}>A worked example. Nothing is saved — refresh to reset.</div>
     <div style=${{borderTop:'1px solid '+C.line,margin:'0 -34px 18px'}}></div>
-    <${Btn} kind="ghost" style=${{width:'100%',marginBottom:10}} onClick=${()=>{setMode('login');setErr('')}}>Log in to an existing account</${Btn}>
-    <${Btn} kind="soft" style=${{width:'100%'}} onClick=${()=>{setMode('signup');setErr('')}}>Create a new account</${Btn}>
+    <${Btn} kind="soft" style=${{width:'100%'}} onClick=${()=>{setMode('email');setErr('')}}>Continue with email →</${Btn}>
     <div style=${{marginTop:20}}><${Disclaimer}/></div>
   </div></div>`;
 
-  const doLogin=()=>{
-    if(!local || local.auth?.email!==email.trim().toLowerCase()){ setErr('No account found with that email. Try creating one.'); return; }
-    if(local.auth?.pw!==pw){ setErr('Incorrect password.'); return; }
-    onLogin(local);
-  };
-  const doSignup=()=>{
-    if(!email.trim()||!pw){ setErr('Enter an email and a password.'); return; }
-    onSignup(email.trim().toLowerCase(), pw);
-  };
+  async function sendLink(){
+    const e=email.trim().toLowerCase();
+    if(!e||!e.includes('@')){ setErr('Enter a valid email.'); return; }
+    setBusy(true); setErr('');
+    try{
+      const res=await onMagicLink(e);
+      if(res && res.ok) setMode('sent');
+      else setErr((res&&res.error)||'Something went wrong — try again.');
+    }catch(ex){ setErr('Could not reach the secure database. Check your connection and try again.'); }
+    setBusy(false);
+  }
+
+  if(mode==='sent') return html`<div style=${wrap}><div style=${box}>
+    <div style=${{fontSize:22,fontWeight:700,color:C.green,marginBottom:8}}>Check your email</div>
+    <div style=${{color:C.mute,fontSize:14,lineHeight:1.6}}>We sent a sign-in link to <b>${email}</b>. Click it to continue — it works once and expires in 30 minutes.</div>
+    <div style=${{marginTop:18,fontSize:13}}><a href="#" onClick=${e=>{e.preventDefault();setMode('choose');setEmail('');}}>← back</a></div>
+  </div></div>`;
 
   return html`<div style=${wrap}><div style=${box}>
-    <div style=${{fontSize:22,fontWeight:700,color:C.green,marginBottom:4}}>${mode==='login'?'Welcome back':'Create your account'}</div>
-    <div style=${{color:C.mute,fontSize:14,marginBottom:22}}>${mode==='login'?'Sign in to your books.':'A few minutes and you\'re set up.'}</div>
-    <input style=${inp} placeholder="Email" value=${email} onChange=${e=>setEmail(e.target.value)}/>
-    <input style=${inp} type="password" placeholder="Password" value=${pw} onChange=${e=>setPw(e.target.value)}/>
+    <div style=${{fontSize:22,fontWeight:700,color:C.green,marginBottom:4}}>Sign in to Rentbooks</div>
+    <div style=${{color:C.mute,fontSize:14,marginBottom:22}}>No password to remember — we'll email you a one-time link. New here? The same link creates your account.</div>
+    <input style=${inp} placeholder="Email" value=${email} onChange=${e=>setEmail(e.target.value)} onKeyDown=${e=>{if(e.key==='Enter') sendLink();}}/>
     ${err && html`<div style=${{color:C.red,fontSize:13,marginBottom:12}}>${err}</div>`}
-    <${Btn} style=${{width:'100%',padding:'12px',marginBottom:10}} onClick=${mode==='login'?doLogin:doSignup}>${mode==='login'?'Log in':'Create account'}</${Btn}>
+    <${Btn} disabled=${busy} style=${{width:'100%',padding:'12px',marginBottom:10}} onClick=${sendLink}>${busy?'Sending…':'Email me a sign-in link'}</${Btn}>
     <div style=${{textAlign:'center',fontSize:13,color:C.mute}}>
       <a href="#" onClick=${e=>{e.preventDefault();setMode('choose')}}>← back</a>
-    </div>
-    <div style=${{marginTop:16,padding:'10px 12px',background:C.cream,borderRadius:8,fontSize:11.5,color:C.mute,lineHeight:1.5}}>
-      This MVP stores your account in <b>this browser only</b>. Real login with password reset arrives when storage moves to a secure database (Phase 2).
     </div>
   </div></div>`;
 }
@@ -968,9 +988,10 @@ function Landing({onDemo, onLogin, onSignup}){
 /* ============================================================
    ONBOARDING  (signup -> per-property questionnaire)
    ============================================================ */
-function Onboarding({email, pw, onDone}){
+function Onboarding({email:initialEmail, onDone}){
   const [step,setStep]=useState(0);
   const [name,setName]=useState('');
+  const [email,setEmail]=useState(initialEmail||'');
   const [props,setProps]=useState([]);
   const [draft,setDraft]=useState(newProp());
   function newProp(){ return {
@@ -996,7 +1017,6 @@ function Onboarding({email, pw, onDone}){
   }
   function finish(){
     const db={
-      auth:{email, pw},
       user:{name:name||'You', email, role:'Owner'},
       properties:props.length?props:[{...newProp(),name:'My property',units:[{name:'Unit 1',rent:0}],income:0,exp:0}],
       accounts:[], transactions:[],
@@ -1010,6 +1030,7 @@ function Onboarding({email, pw, onDone}){
     <div style=${{fontSize:20,fontWeight:700,color:C.green,marginBottom:6}}>Welcome to Rentbooks</div>
     <div style=${{color:C.mute,fontSize:14,marginBottom:20}}>Let's set up your portfolio. First — what should we call you?</div>
     <input style=${inp} placeholder="Your name" value=${name} onChange=${e=>setName(e.target.value)} autoFocus/>
+    <input style=${inp} placeholder="Email" value=${email} onChange=${e=>setEmail(e.target.value)}/>
     <${Btn} style=${{width:'100%',marginTop:6}} onClick=${()=>setStep(1)}>Continue →</${Btn}>
   </div></div>`;
 
@@ -1261,9 +1282,11 @@ function UploadModal({db, onClose, onImport}){
    MAIN APP SHELL
    ============================================================ */
 function App(){
-  const [screen,setScreen]=useState('landing'); // landing | onboarding | app
+  const [screen,setScreen]=useState('landing'); // landing | resuming | onboarding | app
   const [db,setDb]=useState(null);
-  const [pending,setPending]=useState(null); // {email,pw}
+  const [pendingEmail,setPendingEmail]=useState('');
+  const [session,setSession]=useState(null); // sessionToken against the secure database, or null (demo / not signed in)
+  const [authError,setAuthError]=useState('');
   const [view,setView]=useState('portfolio');
   const [propId,setPropId]=useState(null);
   const [finView,setFinView]=useState('tax'); // tax | cash
@@ -1272,16 +1295,58 @@ function App(){
   const [demo,setDemo]=useState(false);
 
   function pushToast(m){ setToast(m); setTimeout(()=>setToast(''),3800); }
-  function commit(next){ setDb(next); if(!demo) saveLocal(next); }
+  function commit(next){
+    setDb(next);
+    if(demo) return;
+    if(session) api('saveBook', {sessionToken:session, db:next}).catch(()=>pushToast("Couldn't save to the secure database — check your connection."));
+    else saveLocal(next);
+  }
+
+  // Pick up a magic-link token (?..#token=...) once on load, or resume a session already on file.
+  useEffect(()=>{
+    const m=(window.location.hash||'').match(/token=([^&]+)/);
+    if(m){
+      const token=decodeURIComponent(m[1]);
+      history.replaceState(null,'',window.location.pathname+window.location.search);
+      resumeSession(token);
+      return;
+    }
+    const stored=loadSession();
+    if(stored) resumeSession(stored);
+  },[]);
+
+  async function resumeSession(token){
+    setScreen('resuming');
+    try{
+      const res=await api('getBook', {sessionToken:token});
+      if(!res.ok){ saveSession(null); setAuthError(res.error||'Your sign-in link expired — request a new one.'); setScreen('landing'); return; }
+      saveSession(token); setSession(token); setDemo(false);
+      const stashedEmail=takePendingEmail();
+      if(res.db){ setDb(res.db); setScreen('app'); setView('portfolio'); }
+      else { setPendingEmail(stashedEmail); setScreen('onboarding'); }
+    }catch(ex){
+      setAuthError('Could not reach the secure database. Check your connection and try again.');
+      setScreen('landing');
+    }
+  }
 
   // ---- landing actions
-  const startDemo=()=>{ setDb(demoSeed()); setDemo(true); setScreen('app'); setView('portfolio'); };
-  const login=(local)=>{ setDb(local); setDemo(false); setScreen('app'); setView('portfolio'); };
-  const signup=(email,pw)=>{ setPending({email,pw}); setScreen('onboarding'); };
-  const onboardDone=(newdb)=>{ setDb(newdb); setDemo(false); saveLocal(newdb); setScreen('app'); setView('portfolio'); pushToast('Portfolio created — upload a statement to start your books'); };
+  const startDemo=()=>{ setDb(demoSeed()); setDemo(true); setSession(null); setScreen('app'); setView('portfolio'); };
+  const requestMagicLink=(email)=>{ stashPendingEmail(email); return api('requestLink', {email}); };
+  const onboardDone=(newdb)=>{
+    setDb(newdb); setDemo(false); setScreen('app'); setView('portfolio');
+    if(session) api('saveBook', {sessionToken:session, db:newdb}).catch(()=>pushToast("Couldn't save to the secure database — check your connection."));
+    else saveLocal(newdb);
+    pushToast('Portfolio created — upload a statement to start your books');
+  };
+  const doLogout=()=>{
+    if(session) api('logout', {sessionToken:session}).catch(()=>{});
+    saveSession(null); setSession(null); setDb(null); setDemo(false); setScreen('landing');
+  };
 
-  if(screen==='landing') return html`<${Landing} onDemo=${startDemo} onLogin=${login} onSignup=${signup}/>`;
-  if(screen==='onboarding') return html`<${Onboarding} email=${pending.email} pw=${pending.pw} onDone=${onboardDone}/>`;
+  if(screen==='resuming') return html`<div style=${{minHeight:'100vh',display:'flex',alignItems:'center',justifyContent:'center'}}><div class="spin"></div></div>`;
+  if(screen==='landing') return html`<${Landing} onDemo=${startDemo} onMagicLink=${requestMagicLink} authError=${authError}/>`;
+  if(screen==='onboarding') return html`<${Onboarding} email=${pendingEmail} onDone=${onboardDone}/>`;
 
   const reviewCount=db.transactions.filter(t=>t.status==='review').length;
   const cash=finView==='cash';
@@ -1407,7 +1472,7 @@ function App(){
       <div style=${{flex:1}}></div>
       <div style=${{fontSize:12,color:C.faint,padding:'8px 10px',borderTop:'1px solid '+C.line}}>
         <div style=${{fontWeight:600,color:C.body}}>${db.user.name}</div>
-        <a href="#" style=${{fontSize:12}} onClick=${e=>{e.preventDefault();setScreen('landing');setDb(null);setDemo(false);}}>Log out</a>
+        <a href="#" style=${{fontSize:12}} onClick=${e=>{e.preventDefault();doLogout();}}>Log out</a>
       </div>
     </div>
 

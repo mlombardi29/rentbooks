@@ -39,19 +39,28 @@ The sheets (`Users`, `MagicLinks`, `Sessions`, `Books`) are created
 automatically the first time the script runs — nothing to set up in the
 spreadsheet by hand.
 
-## 3. What's next once you send me the URL
+## 3. Status: wired in
 
-I'll wire `index.html` to call it: replace the current browser-only signup/
-login with "email me a link," add a `secureStore` that loads/saves your
-book via `getBook`/`saveBook`, and build the admin view (`adminUsers` +
-`adminDigest`, already implemented server-side above) so you can see who's
-signed up and which bank formats need attention.
+`index.html` now points at your deployed Web App URL (see `GAS_URL` near the
+top of the `STORE` section) and calls it for "email me a link" sign-in,
+loading/saving your book (`getBook`/`saveBook`), and logout. The frontend
+was tested against a simulated version of your backend's responses — this
+sandbox can't reach `script.google.com` at all (it's outside the network
+policy here), so the real request/response round trip over the actual
+internet has not been verified by me. **Test it yourself once, in a real
+browser:** open the GitHub Pages link, "Continue with email," check that
+the email arrives, click it, confirm you land back in the app signed in.
+If anything goes wrong, the browser console (F12 → Console) will usually
+show why — a CORS error is the most likely failure mode; paste it to me
+and I'll adjust the request shape.
 
-## Known risk to watch for
+The admin view (`adminUsers` + `adminDigest` — who's signed up, which bank
+formats need attention) is implemented server-side already but has no
+frontend page yet. That's the next piece.
 
-Apps Script Web Apps deployed with "Anyone" access typically respond to
-cross-origin `fetch()` calls without extra configuration, which is what the
-frontend will rely on. If you deploy this and something doesn't load, the
-most likely cause is a CORS error in the browser console — tell me what it
-says and I'll adjust the request shape (there are a couple of known
-workarounds if the default doesn't work).
+## If you change Code.gs
+
+Anything you (or I) change in `phase2/Code.gs` only takes effect once you
+paste the update into the Apps Script editor and create a new deployment
+(or update the existing one) — edits to the file in this repo don't reach
+your live script by themselves.
