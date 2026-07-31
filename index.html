@@ -460,14 +460,21 @@ function monthsBetween(d1, d2){
   const a=new Date(d1+'T00:00:00'), b=new Date(d2+'T00:00:00');
   return (b.getFullYear()-a.getFullYear())*12 + (b.getMonth()-a.getMonth());
 }
+// Canadian mortgages compound semi-annually by law (not monthly, unlike US mortgages) —
+// convert the posted nominal annual rate to an effective monthly rate before amortizing.
+function canadianMonthlyRate(ratePct){
+  const semiAnnual = ratePct/100/2;
+  return Math.pow(1+semiAnnual, 2/12) - 1;
+}
 function estimateMortgageSplit(mortgage, txDate, payment){
   if(!mortgage || !mortgage.startBalance || !mortgage.rate || !mortgage.startDate) return null;
   const n = Math.max(0, monthsBetween(mortgage.startDate, txDate));
-  const r = mortgage.rate/100/12;
+  const r = canadianMonthlyRate(mortgage.rate);
   let bal = mortgage.startBalance;
+  const stepPayment = mortgage.monthlyPayment || payment;
   for(let i=0;i<n;i++){
     const interest = bal*r;
-    const principal = Math.min(bal, Math.max(0, payment-interest));
+    const principal = Math.min(bal, Math.max(0, stepPayment-interest));
     bal -= principal;
   }
   const interest = Math.round(Math.max(0, bal*r)*100)/100;
@@ -483,7 +490,7 @@ function roughMortgageSplit(payment){
 function ytdPrincipalEstimate(mortgage, asOfDate){
   if(!mortgage || !mortgage.startBalance || !mortgage.rate || !mortgage.startDate || !mortgage.monthlyPayment) return 0;
   const n = Math.max(0, monthsBetween(mortgage.startDate, asOfDate));
-  const r = mortgage.rate/100/12;
+  const r = canadianMonthlyRate(mortgage.rate);
   const year = Number(asOfDate.slice(0,4));
   let bal = mortgage.startBalance, ytd = 0;
   const cursor = new Date(mortgage.startDate+'T00:00:00');
@@ -496,12 +503,101 @@ function ytdPrincipalEstimate(mortgage, asOfDate){
   }
   return Math.round(ytd*100)/100;
 }
+// Full calendar-year interest/principal estimate, for the "verify against your lender's
+// annual statement" card. Only sums payments that have actually occurred (dates <= today).
+function annualMortgageSplit(mortgage, year, today){
+  if(!mortgage || !mortgage.startBalance || !mortgage.rate || !mortgage.startDate || !mortgage.monthlyPayment) return null;
+  const now = today || new Date().toISOString().slice(0,10);
+  const r = canadianMonthlyRate(mortgage.rate);
+  let bal = mortgage.startBalance, interestSum=0, principalSum=0, paidAny=false;
+  const cursor = new Date(mortgage.startDate+'T00:00:00');
+  const totalMonths = Math.max(0, monthsBetween(mortgage.startDate, now));
+  for(let i=0;i<totalMonths;i++){
+    const interest = bal*r;
+    const principal = Math.min(bal, Math.max(0, mortgage.monthlyPayment-interest));
+    if(cursor.getFullYear()===year){ interestSum+=interest; principalSum+=principal; paidAny=true; }
+    bal -= principal;
+    cursor.setMonth(cursor.getMonth()+1);
+  }
+  if(!paidAny) return null;
+  return {interest:Math.round(interestSum*100)/100, principal:Math.round(principalSum*100)/100, balanceEnd:Math.round(bal*100)/100};
+}
 // Cash view differs from tax view mainly because mortgage principal repayment is real
 // cash out but isn't a deductible expense (only the interest portion is, per line 8710).
 function propFinancials(p, cash){
   const principal = p.principal||0;
   const exp = cash ? p.exp+principal : p.exp;
   return {income:p.income, exp, net:p.income-exp, principal};
+}
+
+/* ============================================================
+   MONTH HELPERS, MONTHLY CHART SERIES, RENT ROLL
+   ============================================================ */
+const MONTH_LETTER=['J','F','M','A','M','J','J','A','S','O','N','D'];
+function monthLetter(ym){ return MONTH_LETTER[Number(ym.slice(5,7))-1]; }
+function monthShort(ym){ return new Date(ym+'-01T00:00:00').toLocaleDateString('en-CA',{month:'short'}); }
+function monthsOfYear(year){ const out=[]; for(let m=1;m<=12;m++) out.push(year+'-'+String(m).padStart(2,'0')); return out; }
+function lastNMonths(n, endYm){
+  const [ey,em]=(endYm||new Date().toISOString().slice(0,7)).split('-').map(Number);
+  const out=[];
+  for(let i=n-1;i>=0;i--){
+    const d=new Date(ey, em-1-i, 1);
+    out.push(d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'));
+  }
+  return out;
+}
+function daysAgo(dateStr){
+  if(!dateStr) return null;
+  return Math.max(0, Math.round((new Date()-new Date(dateStr+'T00:00:00'))/86400000));
+}
+// Monthly income/deductible-expense series for the property chart. Real confirmed
+// transactions win; a demo-only backfill (p.monthlyDemo) fills months with no real
+// data yet, purely so the demo account isn't a flat empty chart for its first weeks.
+function monthlySeries(p, txns, cash, monthKeys){
+  return monthKeys.map(m=>{
+    const monthTxns=txns.filter(t=>t.status==='confirmed'&&t.propertyId===p.id&&t.date.slice(0,7)===m);
+    let income=monthTxns.filter(t=>T776_LINES[t.category]?.kind==='income').reduce((a,t)=>a+t.amount,0);
+    let exp=monthTxns.filter(t=>T776_LINES[t.category]?.kind==='expense').reduce((a,t)=>a+Math.abs(t.amount),0);
+    if(cash) exp+=monthTxns.filter(t=>T776_LINES[t.category]?.kind==='principal').reduce((a,t)=>a+Math.abs(t.amount),0);
+    if(income===0 && exp===0 && p.monthlyDemo?.[m]){
+      const d=p.monthlyDemo[m];
+      income=d.income; exp=cash?d.exp+(d.principal||0):d.exp;
+    }
+    return {m, income, exp};
+  });
+}
+// Which month a property's books actually reach — the same "conservative, earliest
+// latest-transaction across its accounts" rule the portfolio page uses, so a stale
+// account can't make the rent roll assume rent arrived for a month with no statement.
+function booksThroughForProperty(db, p){
+  const accts=db.accounts.filter(a=>a.propertyId===p.id);
+  const latest=accts.map(a=>db.transactions.filter(t=>t.accountId===a.id).reduce((mx,t)=>t.date>mx?t.date:mx,'')).filter(Boolean);
+  if(!latest.length) return p.booksThroughDemo||null;
+  return latest.reduce((mn,d)=>d<mn?d:mn);
+}
+// Rent roll: for each unit x month, did the expected rent arrive? A manual override
+// always wins; otherwise look for a matching deposit (any status — arrival is a cash
+// question, separate from whether it's been categorized/confirmed yet); months past
+// what any statement has covered read as "awaiting statement," not "missing." A
+// demo-only backfill fills in months with no real transaction history yet.
+function computeRentRoll(p, txns, monthKeys, booksThroughYm){
+  const overrides=p.rentRollOverrides||{};
+  return (p.units||[]).map(u=>{
+    const cells=monthKeys.map(m=>{
+      const ov=overrides[u.id]?.[m];
+      if(ov) return {m, status:ov, manual:true};
+      if(!booksThroughYm || m>booksThroughYm) return {m, status:'future'};
+      const match=txns.find(t=>t.propertyId===p.id && t.unitId===u.id && t.date.slice(0,7)===m && t.amount>0);
+      if(match){
+        const ratio=u.rent ? match.amount/u.rent : 1;
+        return {m, status: ratio>=0.9 ? 'paid':'partial', amount:match.amount};
+      }
+      const demo=p.rentRollDemo?.[u.id]?.[m];
+      if(demo) return {m, status:demo};
+      return {m, status:'missing'};
+    });
+    return {unit:u, cells};
+  });
 }
 
 /* ============================================================
@@ -700,25 +796,58 @@ function demoSeed(){
   return {
     user:{name:'Sam Kaur', email:'sam@kaurproperties.ca', role:'Owner'},
     properties:[
-      {id:'maple', name:'18 Maplewood Ave', city:'Hamilton, ON', heldBy:'personal', ownPct:100, coOwners:[],
-       units:[{name:'Unit 1',rent:1650},{name:'Unit 2',rent:1450},{name:'Unit 3',rent:1100}],
-       moneyFlow:{rentChannel:'direct', hasPM:false}, taxInMortgage:false, hasMortgage:true,
-       mortgage:{startBalance:410000, rate:5.24, type:'fixed', amortYears:25, startDate:'2023-09-01', monthlyPayment:2236.18},
-       income:34200, exp:21480, principal:3055},
-      {id:'barton', name:'244 Barton St E', city:'Hamilton, ON', heldBy:'corp', corpName:'2011334 Ontario Inc.', ownPct:100, coOwners:[],
-       units:[{name:'Unit 1',rent:1150},{name:'Unit 2',rent:1150},{name:'Unit 3',rent:975},{name:'Unit 4',rent:1050},{name:'Unit 5',rent:1225},{name:'Unit 6',rent:995}],
-       moneyFlow:{rentChannel:'pm', hasPM:true, pmName:'Goldview Property Mgmt'}, taxInMortgage:false, hasMortgage:false,
-       income:55320, exp:31204},
-      {id:'erie', name:'77 Erie Ave #12', city:'Brantford, ON', heldBy:'personal', ownPct:50, coOwners:[{name:'A. Kaur', pct:50, heldBy:'personal'}],
-       units:[{name:'Unit 12',rent:1900}],
-       moneyFlow:{rentChannel:'direct', hasPM:false}, taxInMortgage:false, hasMortgage:false,
-       income:11400, exp:8930}
+      {id:'maple', name:'18 Maplewood Ave', city:'Hamilton, ON', heldBy:'personal', ownPct:100, coOwners:[], archived:false,
+       units:[{id:'u1',name:'Unit 1',rent:1650},{id:'u2',name:'Unit 2',rent:1450},{id:'u3',name:'Unit 3',rent:1100}],
+       moneyFlow:{rentChannel:'direct', hasPM:false, history:[{asOf:'2025-01-01', rentChannel:'direct', hasPM:false}]},
+       taxInMortgage:false, hasMortgage:true,
+       mortgage:{startBalance:410000, rate:5.24, type:'fixed', termYears:5, amortYears:25, startDate:'2023-09-01', monthlyPayment:2236.18, verifiedYears:{}},
+       income:34200, exp:21480, principal:3055,
+       monthlyDemo:{
+         '2026-01':{income:5600,exp:3400,principal:509}, '2026-02':{income:5750,exp:3600,principal:509},
+         '2026-03':{income:5700,exp:3550,principal:509}, '2026-04':{income:5650,exp:3500,principal:509},
+         '2026-05':{income:5800,exp:3650,principal:509}, '2026-06':{income:5700,exp:3780,principal:510}
+       },
+       rentRollDemo:{
+         u1:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'paid'},
+         u2:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'missing'},
+         u3:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'paid'}
+       },
+       rentRollOverrides:{}},
+      {id:'barton', name:'244 Barton St E', city:'Hamilton, ON', heldBy:'corp', corpName:'2011334 Ontario Inc.', ownPct:100, coOwners:[], archived:false,
+       units:[{id:'u1',name:'Unit 1',rent:1150},{id:'u2',name:'Unit 2',rent:1150},{id:'u3',name:'Unit 3',rent:975},{id:'u4',name:'Unit 4',rent:1050},{id:'u5',name:'Unit 5',rent:1225},{id:'u6',name:'Unit 6',rent:995}],
+       moneyFlow:{rentChannel:'pm', hasPM:true, pmName:'Goldview Property Mgmt', history:[{asOf:'2025-01-01', rentChannel:'pm', hasPM:true, pmName:'Goldview Property Mgmt'}]},
+       taxInMortgage:false, hasMortgage:false,
+       income:55320, exp:31204,
+       monthlyDemo:{
+         '2026-01':{income:9220,exp:5200}, '2026-02':{income:9220,exp:5201}, '2026-03':{income:9220,exp:5201},
+         '2026-04':{income:9220,exp:5201}, '2026-05':{income:9220,exp:5201}, '2026-06':{income:9220,exp:5200}
+       },
+       rentRollDemo:{
+         u1:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'paid'},
+         u2:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'paid'},
+         u3:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'paid'},
+         u4:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'paid'},
+         u5:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'paid'},
+         u6:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'paid'}
+       },
+       rentRollOverrides:{}},
+      {id:'erie', name:'77 Erie Ave #12', city:'Brantford, ON', heldBy:'personal', ownPct:50, coOwners:[{name:'A. Kaur', pct:50, heldBy:'personal'}], archived:false,
+       units:[{id:'u1',name:'Unit 12',rent:1900}],
+       moneyFlow:{rentChannel:'direct', hasPM:false, history:[{asOf:'2025-01-01', rentChannel:'direct', hasPM:false}]},
+       taxInMortgage:false, hasMortgage:false,
+       income:11400, exp:8930, booksThroughDemo:'2026-06-21',
+       monthlyDemo:{
+         '2026-01':{income:1900,exp:1488}, '2026-02':{income:1900,exp:1488}, '2026-03':{income:1900,exp:1488},
+         '2026-04':{income:1900,exp:1488}, '2026-05':{income:1900,exp:1488}, '2026-06':{income:1900,exp:1490}
+       },
+       rentRollDemo:{u1:{'2026-02':'paid','2026-03':'paid','2026-04':'paid','2026-05':'paid','2026-06':'paid'}},
+       rentRollOverrides:{}}
     ],
     accounts:[
-      {id:'a1', institution:'TD', type:'chequing', label:'TD Chequing ••4471', validated:true, propertyId:'maple'},
-      {id:'a2', institution:'TD', type:'visa', label:'TD Visa ••8802', validated:true, propertyId:'maple'},
-      {id:'a3', institution:'RBC', type:'chequing', label:'RBC Business ••3390', validated:false, propertyId:'barton'},
-      {id:'a4', institution:'BMO', type:'chequing', label:'BMO Chequing ••1177', validated:false, propertyId:'erie'}
+      {id:'a1', institution:'TD', type:'chequing', label:'TD Chequing ••4471', validated:true, propertyId:'maple', lastUploadedAt:'2026-07-04'},
+      {id:'a2', institution:'TD', type:'visa', label:'TD Visa ••8802', validated:true, propertyId:'maple', lastUploadedAt:'2026-06-25', lastTxnDateDemo:'2026-06-21'},
+      {id:'a3', institution:'RBC', type:'chequing', label:'RBC Business ••3390', validated:false, propertyId:'barton', lastUploadedAt:'2026-06-26'},
+      {id:'a4', institution:'BMO', type:'chequing', label:'BMO Chequing ••1177', validated:false, propertyId:'erie', lastUploadedAt:'2026-06-22', lastTxnDateDemo:'2026-06-21'}
     ],
     transactions:[
       {id:1, date:'2026-06-30', desc:'E-TRANSFER — J. MORRISON', accountId:'a1', propertyId:'maple', amount:1450, suggested:'Rent received', confidence:88, kind:'plain', status:'review'},
@@ -1189,10 +1318,47 @@ function App(){
     commit(next); pushToast(`Split: ${money2(interestAmt)} interest · ${money2(principalAmt)} principal${estimated?' (estimated)':''}`);
   }
   function saveMortgage(propId, details){
-    const next={...db, properties:db.properties.map(p=>p.id===propId
-      ? {...p, mortgage:details, principal:ytdPrincipalEstimate(details, db.transactions.reduce((mx,t)=>t.date>mx?t.date:mx,'2026-01-01'))}
-      : p)};
+    const next={...db, properties:db.properties.map(p=>{
+      if(p.id!==propId) return p;
+      const mortgage={verifiedYears:p.mortgage?.verifiedYears||{}, ...details};
+      return {...p, mortgage, principal:ytdPrincipalEstimate(mortgage, db.transactions.reduce((mx,t)=>t.date>mx?t.date:mx,'2026-01-01'))};
+    })};
     commit(next); pushToast('Mortgage details saved — splits and cash view now use them');
+  }
+  function verifyMortgageYear(propId, year, interest, principal){
+    const next={...db, properties:db.properties.map(p=>p.id!==propId?p:{...p, mortgage:{...p.mortgage,
+      verifiedYears:{...(p.mortgage.verifiedYears||{}), [year]:{interest:Number(interest), principal:Number(principal), verifiedAt:new Date().toISOString().slice(0,10)}}}})};
+    commit(next); pushToast(`${year} mortgage interest/principal verified from your lender's statement`);
+  }
+  function saveRentStatus(propId, unitId, month, status){
+    const next={...db, properties:db.properties.map(p=>{
+      if(p.id!==propId) return p;
+      const overrides={...(p.rentRollOverrides||{})};
+      const forUnit={...(overrides[unitId]||{})};
+      if(status==='clear') delete forUnit[month]; else forUnit[month]=status;
+      overrides[unitId]=forUnit;
+      return {...p, rentRollOverrides:overrides};
+    })};
+    commit(next);
+  }
+  function updateUnit(propId, unitId, patch){
+    const next={...db, properties:db.properties.map(p=>p.id!==propId?p:{...p, units:p.units.map(u=>u.id===unitId?{...u,...patch}:u)})};
+    commit(next);
+  }
+  function archiveProperty(propId, archived){
+    const next={...db, properties:db.properties.map(p=>p.id===propId?{...p,archived}:p)};
+    commit(next);
+    if(archived){ setView('portfolio'); pushToast('Archived — sold properties stay out of your active portfolio.'); }
+    else pushToast('Unarchived');
+  }
+  function updateMoneyFlow(propId, patch){
+    const next={...db, properties:db.properties.map(p=>{
+      if(p.id!==propId) return p;
+      const flow={...p.moneyFlow, ...patch};
+      const asOf=new Date().toISOString().slice(0,10);
+      return {...p, moneyFlow:{...flow, history:[...(p.moneyFlow.history||[]), {asOf, ...flow}]}};
+    })};
+    commit(next); pushToast('Updated how rent arrives, effective today');
   }
   function confirmAll(){
     const toConfirm=db.transactions.filter(t=>t.status==='review');
@@ -1233,7 +1399,7 @@ function App(){
       ${nav('Accounts','accounts')}
       ${nav('People','people')}
       <div style=${{marginTop:14,fontSize:11,fontWeight:700,color:C.faint,padding:'0 10px 6px'}}>PROPERTIES</div>
-      ${db.properties.map(p=>html`<button key=${p.id} onClick=${()=>{setView('property');setPropId(p.id)}} style=${{display:'flex',alignItems:'center',gap:8,width:'100%',padding:'7px 10px',border:'none',borderRadius:8,fontSize:13,textAlign:'left',background:view==='property'&&propId===p.id?C.greenSoft:'transparent',color:view==='property'&&propId===p.id?C.green:C.mute}}>
+      ${db.properties.filter(p=>!p.archived).map(p=>html`<button key=${p.id} onClick=${()=>{setView('property');setPropId(p.id)}} style=${{display:'flex',alignItems:'center',gap:8,width:'100%',padding:'7px 10px',border:'none',borderRadius:8,fontSize:13,textAlign:'left',background:view==='property'&&propId===p.id?C.greenSoft:'transparent',color:view==='property'&&propId===p.id?C.green:C.mute}}>
         <span style=${{width:7,height:7,borderRadius:99,flex:'none',background:db.transactions.some(t=>t.propertyId===p.id&&t.status==='review')?C.red:C.greenLine}}></span>
         <span style=${{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>${p.name}</span>
       </button>`)}
@@ -1248,7 +1414,9 @@ function App(){
     <!-- main -->
     <div style=${{flex:1,padding:'28px 34px',marginTop:demo?28:0,maxWidth:1000}}>
       ${view==='portfolio' && html`<${Portfolio} db=${db} cash=${cash} setFin=${setFinView} open=${(id)=>{setView('property');setPropId(id)}} reviewCount=${reviewCount} goReview=${()=>setView('review')}/>`}
-      ${view==='property' && html`<${Property} db=${db} propId=${propId} back=${()=>setView('portfolio')} cash=${cash} setFin=${setFinView} saveMortgage=${saveMortgage}/>`}
+      ${view==='property' && html`<${Property} db=${db} propId=${propId} back=${()=>setView('portfolio')} cash=${cash} setFin=${setFinView}
+        saveMortgage=${saveMortgage} verifyMortgageYear=${verifyMortgageYear} saveRentStatus=${saveRentStatus}
+        updateUnit=${updateUnit} archiveProperty=${archiveProperty} updateMoneyFlow=${updateMoneyFlow} openUpload=${()=>setUpload(true)}/>`}
       ${view==='review' && html`<${Review} db=${db} confirm=${confirmTx} recat=${recat} confirmAll=${confirmAll} confirmSplit=${confirmSplit} offsets=${findOffsets(db.transactions.filter(t=>t.status==='review'))}/>`}
       ${view==='tax' && html`<${TaxTime} db=${db}/>`}
       ${view==='accounts' && html`<${Accounts} db=${db}/>`}
@@ -1277,7 +1445,8 @@ function Sparkline({propId}){
 }
 function Portfolio({db, cash, setFin, open, reviewCount, goReview}){
   const pill=(on)=>({padding:'7px 16px',border:'none',borderRadius:99,fontSize:12.5,fontWeight:700,cursor:'pointer',background:on?'#fff':'rgba(255,255,255,.14)',color:on?C.green:'rgba(255,255,255,.85)'});
-  const fin=db.properties.map(p=>propFinancials(p,cash));
+  const active=db.properties.filter(p=>!p.archived);
+  const fin=active.map(p=>propFinancials(p,cash));
   const totInc=fin.reduce((a,f)=>a+f.income,0);
   const totExp=fin.reduce((a,f)=>a+f.exp,0);
   return html`<${Fragment}>
@@ -1307,7 +1476,7 @@ function Portfolio({db, cash, setFin, open, reviewCount, goReview}){
         ? 'Cash view — what actually left or entered your bank account, including mortgage principal repayment. It\'s usually lower than tax view because principal isn\'t deductible, but it is real cash.'
         : 'Tax view — income minus deductible expenses only, exactly what Form T776 (or the T2) sees. Mortgage principal is excluded because the CRA doesn\'t treat it as an expense.'}
     </div>
-    ${db.properties.map((p,i)=>{
+    ${active.map((p,i)=>{
       const f=fin[i];
       const toReview=db.transactions.filter(t=>t.propertyId===p.id&&t.status==='review').length;
       const netNote=p.moneyFlow?.rentChannel==='pm'&&p.moneyFlow?.pmNet&&!p.moneyFlow?.pmStatement;
@@ -1347,29 +1516,47 @@ function Portfolio({db, cash, setFin, open, reviewCount, goReview}){
 /* ============================================================
    PROPERTY DETAIL
    ============================================================ */
-function MortgageCard({p, onSave}){
+function MortgageCard({p, onSave, onVerify}){
   const [edit,setEdit]=useState(!p.mortgage);
   const m=p.mortgage||{};
+  const [lender,setLender]=useState(m.lender||'');
+  const [accountMask,setAccountMask]=useState(m.accountMask||'');
   const [startBalance,setStartBalance]=useState(m.startBalance||'');
   const [rate,setRate]=useState(m.rate||'');
   const [type,setType]=useState(m.type||'fixed');
+  const [termYears,setTermYears]=useState(m.termYears||5);
+  const [amortYears,setAmortYears]=useState(m.amortYears||25);
   const [startDate,setStartDate]=useState(m.startDate||'');
   const [monthlyPayment,setMonthlyPayment]=useState(m.monthlyPayment||'');
+  const [verifying,setVerifying]=useState(false);
+  const [vInterest,setVInterest]=useState(''); const [vPrincipal,setVPrincipal]=useState('');
   const inputStyle={border:'1px solid '+C.line,borderRadius:8,padding:'7px 10px',fontSize:13.5,width:'100%',boxSizing:'border-box'};
   const lbl={fontSize:11,fontWeight:700,color:C.mute,marginBottom:4,display:'block'};
   function save(){
     if(!startBalance||!rate||!startDate||!monthlyPayment) return;
-    onSave({startBalance:Number(startBalance), rate:Number(rate), type, startDate, monthlyPayment:Number(monthlyPayment)});
+    onSave({lender, accountMask, startBalance:Number(startBalance), rate:Number(rate), type,
+      termYears:Number(termYears)||5, amortYears:Number(amortYears)||25, startDate, monthlyPayment:Number(monthlyPayment)});
     setEdit(false);
+  }
+  const year=new Date().getFullYear()-1;
+  const verified=p.mortgage?.verifiedYears?.[year];
+  const est=(!edit && p.mortgage) ? annualMortgageSplit(p.mortgage, year) : null;
+  const balSplit=(!edit && p.mortgage) ? estimateMortgageSplit(p.mortgage, new Date().toISOString().slice(0,10), p.mortgage.monthlyPayment) : null;
+  function submitVerify(){
+    if(!vInterest||!vPrincipal) return;
+    onVerify(year, vInterest, vPrincipal);
+    setVerifying(false);
   }
   return html`<div style=${{background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'18px 22px',marginBottom:16}}>
     <div style=${{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:edit?14:6}}>
-      <div style=${{fontSize:15,fontWeight:700}}>Mortgage</div>
+      <div style=${{fontSize:15,fontWeight:700}}>Mortgage${p.mortgage?.lender?' — '+p.mortgage.lender+(p.mortgage.accountMask?' ••'+p.mortgage.accountMask:''):''}</div>
       ${!edit && html`<button onClick=${()=>setEdit(true)} style=${{background:'none',border:'none',color:C.green,fontSize:12.5,fontWeight:600,cursor:'pointer'}}>${p.mortgage?'Edit':'+ Add details'}</button>`}
     </div>
     ${edit ? html`<${Fragment}>
-      <div style=${{fontSize:12.5,color:C.mute,marginBottom:12,lineHeight:1.5}}>Used only to <b>estimate</b> the interest/principal split on mortgage payments via amortization — not your actual statement. Always confirm against your lender's year-end mortgage statement.</div>
+      <div style=${{fontSize:12.5,color:C.mute,marginBottom:12,lineHeight:1.5}}>Used only to <b>estimate</b> the interest/principal split on mortgage payments via amortization — not your actual statement. Canadian mortgages compound semi-annually; that's assumed automatically. Always confirm against your lender's annual mortgage statement.</div>
       <div style=${{display:'grid',gridTemplateColumns:'1fr 1fr',gap:12,marginBottom:12}}>
+        <div><label style=${lbl}>Lender</label><input style=${inputStyle} value=${lender} onChange=${e=>setLender(e.target.value)} placeholder="e.g. Scotiabank"/></div>
+        <div><label style=${lbl}>Account (last 4)</label><input style=${inputStyle} value=${accountMask} maxLength="4" onChange=${e=>setAccountMask(e.target.value)}/></div>
         <div><label style=${lbl}>Starting balance ($)</label><input style=${inputStyle} type="number" value=${startBalance} onChange=${e=>setStartBalance(e.target.value)}/></div>
         <div><label style=${lbl}>Interest rate (%)</label><input style=${inputStyle} type="number" step="0.01" value=${rate} onChange=${e=>setRate(e.target.value)}/></div>
         <div><label style=${lbl}>Rate type</label>
@@ -1378,38 +1565,250 @@ function MortgageCard({p, onSave}){
           </div>
         </div>
         <div><label style=${lbl}>Start date</label><input style=${inputStyle} type="date" value=${startDate} onChange=${e=>setStartDate(e.target.value)}/></div>
+        <div><label style=${lbl}>Term (years)</label><input style=${inputStyle} type="number" value=${termYears} onChange=${e=>setTermYears(e.target.value)}/></div>
+        <div><label style=${lbl}>Amortization (years)</label><input style=${inputStyle} type="number" value=${amortYears} onChange=${e=>setAmortYears(e.target.value)}/></div>
         <div><label style=${lbl}>Monthly payment ($)</label><input style=${inputStyle} type="number" value=${monthlyPayment} onChange=${e=>setMonthlyPayment(e.target.value)}/></div>
       </div>
       <${Btn} onClick=${save}>Save</${Btn}>
     </${Fragment}>`
-    : (p.mortgage ? html`<div style=${{display:'flex',gap:28,flexWrap:'wrap',fontSize:13.5}}>
-        <div><div style=${{color:C.mute,fontSize:12}}>Rate</div><div style=${{fontWeight:600}}>${p.mortgage.rate}% · ${p.mortgage.type}</div></div>
-        <div><div style=${{color:C.mute,fontSize:12}}>Monthly payment</div><div style=${{fontWeight:600}}>$${Number(p.mortgage.monthlyPayment).toLocaleString('en-CA')}</div></div>
-        <div><div style=${{color:C.mute,fontSize:12}}>On file since</div><div style=${{fontWeight:600}}>${dISO(p.mortgage.startDate)}</div></div>
-      </div>` : html`<div style=${{color:C.faint,fontSize:13}}>No details on file — mortgage payments will be split using a rough, low-confidence estimate until you add your starting balance and rate.</div>`)}
+    : (!p.mortgage ? html`<div style=${{color:C.faint,fontSize:13}}>No details on file — mortgage payments will be split using a rough, low-confidence estimate until you add your starting balance and rate.</div>`
+    : html`<${Fragment}>
+        <div style=${{fontSize:13,color:C.mute,marginBottom:14}}>${p.mortgage.type==='fixed'?'Fixed':'Variable'} ${p.mortgage.rate}% · ${p.mortgage.termYears}-yr term · ${p.mortgage.amortYears}-yr amortization · $${Number(p.mortgage.monthlyPayment).toLocaleString('en-CA',{minimumFractionDigits:2})} monthly · compounds semi-annually (Canadian)</div>
+        ${(verified||est) ? html`<${Fragment}>
+          <div style=${{display:'flex',gap:28,flexWrap:'wrap',marginBottom:14}}>
+            <div><div style=${{fontSize:12,color:C.mute}}>Balance</div><div style=${{fontSize:20,fontWeight:700}}>${balSplit?money(balSplit.balanceAfter):'—'}</div></div>
+            <div><div style=${{fontSize:12,color:C.mute}}>${year} interest ${verified?'':'(estimated)'}</div><div style=${{fontSize:20,fontWeight:700}}>${money2((verified||est).interest)}</div></div>
+            <div><div style=${{fontSize:12,color:C.mute}}>${year} principal ${verified?'':'(estimated)'}</div><div style=${{fontSize:20,fontWeight:700}}>${money2((verified||est).principal)}</div></div>
+          </div>
+          ${verified ? html`<div style=${{background:C.greenSoft,border:'1px solid '+C.greenLine,borderRadius:10,padding:'10px 14px',fontSize:12.5,color:C.green}}>
+              ✓ Verified against your ${year} mortgage statement on ${dISO(verified.verifiedAt)}. <a href="#" onClick=${e=>{e.preventDefault();setVerifying(true);}} style=${{color:C.green}}>Re-verify</a>
+            </div>`
+          : verifying ? html`<div style=${{background:C.amberSoft,border:'1px solid '+C.amberLine,borderRadius:10,padding:14}}>
+              <div style=${{fontSize:12.5,color:C.amber,marginBottom:8}}>Enter the actual figures from your ${year} mortgage annual statement:</div>
+              <div style=${{display:'flex',gap:10,flexWrap:'wrap',alignItems:'flex-end'}}>
+                <div><label style=${lbl}>Interest paid</label><input style=${inputStyle} type="number" step="0.01" value=${vInterest} onChange=${e=>setVInterest(e.target.value)}/></div>
+                <div><label style=${lbl}>Principal paid</label><input style=${inputStyle} type="number" step="0.01" value=${vPrincipal} onChange=${e=>setVPrincipal(e.target.value)}/></div>
+                <${Btn} onClick=${submitVerify}>Save</${Btn}>
+                <button onClick=${()=>setVerifying(false)} style=${{background:'none',border:'none',color:C.faint,fontSize:12.5,cursor:'pointer'}}>Cancel</button>
+              </div>
+            </div>`
+          : html`<div style=${{background:C.amberSoft,border:'1px solid '+C.amberLine,borderRadius:10,padding:'12px 14px',display:'flex',justifyContent:'space-between',alignItems:'center',gap:12,flexWrap:'wrap'}}>
+              <div style=${{fontSize:12.5,color:C.amber,lineHeight:1.5}}>These splits are <b>estimates</b> from your mortgage details. Verify against your lender's ${year} annual statement so the deductible interest on your T776 is exact.</div>
+              <${Btn} onClick=${()=>setVerifying(true)}>Verify ${year}</${Btn}>
+            </div>`}
+        </${Fragment}>` : html`<div style=${{color:C.faint,fontSize:13}}>No mortgage payments recorded for ${year} yet.</div>`}
+      </${Fragment}>`)}
   </div>`;
 }
-function Property({db, propId, back, cash, setFin, saveMortgage}){
+function MonthlyChart({p, db, cash, onToggle}){
+  const year=new Date().getFullYear();
+  const months=monthsOfYear(year);
+  const throughYm=(booksThroughForProperty(db,p)||'').slice(0,7);
+  const series=monthlySeries(p, db.transactions, cash, months);
+  const max=Math.max(1, ...series.map(s=>Math.max(s.income,s.exp)));
+  const pill=(on)=>({padding:'6px 14px',border:'none',borderRadius:99,fontSize:12,fontWeight:on?700:600,background:on?'#fff':'transparent',color:on?C.green:C.mute,boxShadow:on?'0 1px 3px rgba(25,26,28,.12)':'none'});
+  return html`<div style=${{background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'18px 22px',marginBottom:16}}>
+    <div style=${{display:'flex',justifyContent:'space-between',alignItems:'center',flexWrap:'wrap',gap:10}}>
+      <div style=${{display:'flex',alignItems:'center',gap:14,flexWrap:'wrap'}}>
+        <div style=${{fontSize:15,fontWeight:700}}>${year} by month</div>
+        <div style=${{display:'flex',alignItems:'center',gap:6,fontSize:12,color:C.mute}}><span style=${{width:8,height:8,borderRadius:99,background:C.green,display:'inline-block'}}></span>Income</div>
+        <div style=${{display:'flex',alignItems:'center',gap:6,fontSize:12,color:C.mute}}><span style=${{width:8,height:8,borderRadius:99,background:C.line,display:'inline-block'}}></span>Deductible expenses</div>
+      </div>
+      <div style=${{display:'flex',gap:4,background:C.cream,borderRadius:99,padding:3}}>
+        <button onClick=${()=>onToggle('tax')} style=${pill(!cash)}>Tax view</button>
+        <button onClick=${()=>onToggle('cash')} style=${pill(cash)}>Cash view</button>
+      </div>
+    </div>
+    <div style=${{display:'flex',alignItems:'flex-end',gap:10,height:100,margin:'18px 0 6px'}}>
+      ${series.map(s=>{
+        const populated=s.m<=throughYm;
+        return html`<div key=${s.m} style=${{flex:1,display:'flex',flexDirection:'column',alignItems:'center',gap:4}}>
+          <div style=${{display:'flex',alignItems:'flex-end',gap:3,height:76}}>
+            ${populated ? html`<${Fragment}>
+              <div style=${{width:9,height:Math.max(3,s.income/max*76)+'px',background:C.green,borderRadius:2}}></div>
+              <div style=${{width:9,height:Math.max(3,s.exp/max*76)+'px',background:C.line,borderRadius:2}}></div>
+            </${Fragment}>` : html`<div style=${{width:16,height:2,background:C.line,marginBottom:2}}></div>`}
+          </div>
+          <div style=${{fontSize:11,color:C.faint}}>${monthLetter(s.m)}</div>
+        </div>`;
+      })}
+    </div>
+    <div style=${{fontSize:12,color:C.mute,lineHeight:1.5}}>
+      ${cash
+        ? 'Cash view — income minus everything that actually left the bank, including mortgage principal.'
+        : 'Tax view — income minus deductible expenses only, exactly what Form T776 (or the T2) sees. Mortgage principal is excluded because the CRA doesn\'t treat it as an expense.'}
+    </div>
+  </div>`;
+}
+function RentRollSection({p, db, saveRentStatus, updateUnit}){
+  const months=lastNMonths(6);
+  const through=booksThroughForProperty(db,p);
+  const throughYm=(through||'').slice(0,7);
+  const rows=computeRentRoll(p, db.transactions, months, throughYm);
+  const missingCount=rows.reduce((a,r)=>a+r.cells.filter(c=>c.status==='missing').length,0);
+  const [open,setOpen]=useState(missingCount>0);
+  const [editingUnit,setEditingUnit]=useState(null);
+  const [editName,setEditName]=useState(''); const [editRent,setEditRent]=useState('');
+  const [selectedCell,setSelectedCell]=useState(null);
+
+  const STATUS_STYLE={
+    paid:{bg:C.greenSoft,color:C.green}, missing:{bg:C.redSoft,color:C.red},
+    late:{bg:C.amberSoft,color:C.amber}, partial:{bg:C.amberSoft,color:C.amber},
+    unpaid:{bg:'#f3d9d0',color:C.red}, vacant:{bg:'#fff',color:C.faint}, future:{bg:C.cream,color:C.faint}
+  };
+  const STATUS_LABEL={paid:'Paid',missing:'Missing from statement',late:'Late',partial:'Partial',unpaid:'Unpaid',vacant:'Vacant',future:'Awaiting statement'};
+  function cellText(c){
+    if(c.status==='paid') return c.amount?String(Math.round(c.amount)):'✓';
+    if(c.status==='partial') return c.amount?String(Math.round(c.amount)):'Partial';
+    if(c.status==='missing') return '!';
+    if(c.status==='future') return '···';
+    if(c.status==='late') return 'Late';
+    if(c.status==='unpaid') return 'Unpaid';
+    if(c.status==='vacant') return '—';
+    return '';
+  }
+  let flagged=null;
+  rows.forEach(r=>r.cells.forEach(c=>{ if(c.status==='missing' && (!flagged||c.m>flagged.m)) flagged={unit:r.unit, m:c.m}; }));
+
+  function startEdit(u){ setEditingUnit(u.id); setEditName(u.name); setEditRent(u.rent); setSelectedCell(null); }
+  function saveEdit(){ updateUnit(p.id, editingUnit, {name:editName, rent:Number(editRent)||0}); setEditingUnit(null); }
+  function classifyBtn(unitId, m, status, label, active){
+    return html`<button key=${status} onClick=${()=>{saveRentStatus(p.id, unitId, m, status); setSelectedCell(null);}}
+      style=${{padding:'8px 14px',borderRadius:8,border:'1px solid '+(active?C.ink:C.warmLine),background:active?C.ink:'#fff',color:active?'#fff':C.body,fontSize:12.5,fontWeight:600,cursor:'pointer'}}>${label}</button>`;
+  }
+
+  return html`<div style=${{background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'18px 22px',marginBottom:16}}>
+    <div style=${{display:'flex',alignItems:'center',gap:8,cursor:'pointer',flexWrap:'wrap'}} onClick=${()=>setOpen(!open)}>
+      <span style=${{fontSize:12,color:C.mute}}>${open?'▾':'▸'}</span>
+      <span style=${{fontSize:15,fontWeight:700}}>Rent roll</span>
+      <span style=${{fontSize:12.5,color:C.mute}}>${p.units.length} unit${p.units.length>1?'s':''} · ${monthShort(months[0])} – ${monthShort(months[months.length-1])} ${months[months.length-1].slice(0,4)}${missingCount>0?` · ${missingCount} month${missingCount>1?'s':''} needs attention`:''} · ${open?'built from confirmed rent transactions':'click to expand'}</span>
+    </div>
+
+    ${open && html`<${Fragment}>
+      ${flagged && html`<div style=${{background:C.redSoft,border:'1px solid '+C.redLine,borderRadius:12,padding:'14px 18px',margin:'14px 0'}}>
+        <div style=${{fontWeight:700,fontSize:14,color:C.red,marginBottom:4}}>${flagged.unit.name} rent missing from your latest statement</div>
+        <div style=${{fontSize:12.5,color:C.body,marginBottom:10,lineHeight:1.5}}>Your books run through ${through?dISO(through):'your last statement'} — the usual $${(flagged.unit.rent||0).toLocaleString('en-CA')} for ${flagged.unit.name} isn't in it. Tell us what happened (you can change this any time):</div>
+        <div style=${{display:'flex',gap:8,flexWrap:'wrap'}}>
+          ${['missing','late','partial','unpaid','vacant'].map(s=>classifyBtn(flagged.unit.id, flagged.m, s, s==='partial'?'Partial...':s[0].toUpperCase()+s.slice(1), s==='missing'))}
+        </div>
+      </div>`}
+
+      <div style=${{overflowX:'auto',marginTop:14}}>
+        <table style=${{width:'100%',borderCollapse:'separate',borderSpacing:'6px 4px'}}>
+          <thead><tr>
+            <th style=${{textAlign:'left',fontSize:11,fontWeight:700,color:C.mute,padding:'0 6px'}}></th>
+            ${months.map(m=>html`<th key=${m} style=${{fontSize:11,fontWeight:700,color:C.mute,textAlign:'center'}}>${monthShort(m)}</th>`)}
+          </tr></thead>
+          <tbody>
+            ${rows.map(r=>html`<tr key=${r.unit.id}>
+              <td style=${{minWidth:120,padding:'0 6px'}}>
+                ${editingUnit===r.unit.id ? html`<div style=${{display:'flex',flexDirection:'column',gap:4}}>
+                    <input value=${editName} onChange=${e=>setEditName(e.target.value)} style=${{fontSize:13,padding:'4px 6px',border:'1px solid '+C.line,borderRadius:6}}/>
+                    <input type="number" value=${editRent} onChange=${e=>setEditRent(e.target.value)} style=${{fontSize:12,padding:'4px 6px',border:'1px solid '+C.line,borderRadius:6}}/>
+                    <div style=${{display:'flex',gap:6}}>
+                      <button onClick=${saveEdit} style=${{fontSize:11,color:C.green,fontWeight:700,background:'none',border:'none',cursor:'pointer'}}>Save</button>
+                      <button onClick=${()=>setEditingUnit(null)} style=${{fontSize:11,color:C.faint,background:'none',border:'none',cursor:'pointer'}}>Cancel</button>
+                    </div>
+                  </div>`
+                : html`<div>
+                    <div style=${{fontWeight:600,fontSize:13.5}}>${r.unit.name} <span onClick=${()=>startEdit(r.unit)} style=${{cursor:'pointer',color:C.faint}}>✎</span></div>
+                    <div style=${{fontSize:11.5,color:C.mute}}>$${(r.unit.rent||0).toLocaleString('en-CA')}/mo</div>
+                  </div>`}
+              </td>
+              ${r.cells.map(c=>{
+                const st=STATUS_STYLE[c.status];
+                const sel=selectedCell && selectedCell.unitId===r.unit.id && selectedCell.m===c.m;
+                return html`<td key=${c.m} style=${{textAlign:'center'}}>
+                  <div onClick=${()=>c.status==='future'?null:setSelectedCell(sel?null:{unitId:r.unit.id,m:c.m})}
+                    style=${{padding:'8px 4px',borderRadius:8,background:st.bg,color:st.color,fontWeight:700,fontSize:12.5,cursor:c.status==='future'?'default':'pointer',border:sel?'2px solid '+C.ink:'2px solid transparent'}}>
+                    ${cellText(c)}
+                  </div>
+                </td>`;
+              })}
+            </tr>`)}
+          </tbody>
+        </table>
+      </div>
+
+      ${selectedCell && html`<div style=${{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center',marginTop:12,padding:'10px 0',borderTop:'1px solid '+C.cream}}>
+        <span style=${{fontSize:12,color:C.mute}}>Mark ${monthShort(selectedCell.m)} as:</span>
+        ${['paid','missing','late','partial','unpaid','vacant'].map(s=>classifyBtn(selectedCell.unitId, selectedCell.m, s, s[0].toUpperCase()+s.slice(1), false))}
+        <button onClick=${()=>{saveRentStatus(p.id, selectedCell.unitId, selectedCell.m, 'clear'); setSelectedCell(null);}} style=${{padding:'8px 14px',borderRadius:8,border:'1px solid '+C.warmLine,background:'#fff',color:C.faint,fontSize:12.5,cursor:'pointer'}}>Clear override</button>
+      </div>`}
+
+      <div style=${{display:'flex',gap:14,flexWrap:'wrap',marginTop:12,fontSize:11.5,color:C.mute}}>
+        ${Object.entries(STATUS_LABEL).map(([k,label])=>html`<div key=${k} style=${{display:'flex',alignItems:'center',gap:5}}><span style=${{width:10,height:10,borderRadius:3,background:STATUS_STYLE[k].bg,border:'1px solid '+C.line,display:'inline-block'}}></span>${label}</div>`)}
+      </div>
+      <div style=${{fontSize:11.5,color:C.faint,marginTop:6}}>Click a unit name to rename it or adjust its expected rent. Click any month to correct its outcome.</div>
+    </${Fragment}>`}
+  </div>`;
+}
+function StatementSourcesCard({db, p, openUpload}){
+  const accts=db.accounts.filter(a=>a.propertyId===p.id);
+  return html`<div style=${{background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'18px 22px'}}>
+    <div style=${{fontSize:15,fontWeight:700,marginBottom:12}}>Statement sources</div>
+    ${accts.length===0 ? html`<div style=${{color:C.faint,fontSize:13}}>No accounts linked yet.</div>` : accts.map(a=>{
+      const real=db.transactions.filter(t=>t.accountId===a.id).reduce((mx,t)=>t.date>mx?t.date:mx,'');
+      const through=real||a.lastTxnDateDemo||null;
+      return html`<div key=${a.id} style=${{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'10px 0',borderBottom:'1px solid '+C.cream}}>
+        <div>
+          <div style=${{fontWeight:600,fontSize:13.5}}>${a.label}</div>
+          ${a.lastUploadedAt && html`<div style=${{fontSize:11.5,color:C.faint}}>Uploaded ${dISO(a.lastUploadedAt)}</div>`}
+        </div>
+        <div style=${{textAlign:'right'}}>
+          <div style=${{fontSize:11,color:C.mute}}>Transactions through</div>
+          <div style=${{fontSize:13,fontWeight:700}}>${through?dISO(through):'—'}</div>
+        </div>
+      </div>`;
+    })}
+    <${Btn} kind="ghost" style=${{width:'100%',marginTop:12}} onClick=${openUpload}>↑ Upload a statement for this property</${Btn}>
+  </div>`;
+}
+function RentArrivesCard({p, updateMoneyFlow}){
+  const flow=p.moneyFlow||{};
+  const current=!flow.hasPM ? 'direct' : (flow.pmNet ? 'pm-net' : 'pm-full');
+  const OPTIONS=[
+    {key:'direct', label:'Tenants pay me directly', patch:{rentChannel:'direct', hasPM:false, pmNet:false},
+     note:'Each tenant pays you directly. We match individual deposits to units by amount and payer pattern. No management fee expected.'},
+    {key:'pm-full', label:'Property manager forwards rents in full', patch:{rentChannel:'pm', hasPM:true, pmNet:false},
+     note:'Your manager collects rent and forwards the full amount; their fee shows up as its own expense transaction.'},
+    {key:'pm-net', label:'Property manager deposits net of fees', patch:{rentChannel:'pm', hasPM:true, pmNet:true},
+     note:'Your manager deposits rent minus their fee already taken out. Your bank statement understates gross rent and expenses — ask for an owner statement to see the full picture.'}
+  ];
+  const sel=OPTIONS.find(o=>o.key===current);
+  return html`<div style=${{background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'18px 22px'}}>
+    <div style=${{fontSize:15,fontWeight:700,marginBottom:4}}>How rent arrives</div>
+    <div style=${{fontSize:12,color:C.mute,marginBottom:12}}>Set per property — it tells us what deposits to expect. Changing this takes effect today; past months keep their original assumption.</div>
+    ${OPTIONS.map(o=>html`<button key=${o.key} onClick=${()=>updateMoneyFlow(p.id, o.patch)}
+        style=${{display:'block',width:'100%',textAlign:'left',padding:'10px 14px',borderRadius:10,border:'1px solid '+(current===o.key?C.green:C.line),background:current===o.key?C.greenSoft:'#fff',color:current===o.key?C.green:C.body,fontSize:13,fontWeight:600,cursor:'pointer',marginBottom:8}}>${o.label}</button>`)}
+    ${sel && html`<div style=${{fontSize:12,color:C.mute,lineHeight:1.5,marginTop:4}}>${sel.note}</div>`}
+  </div>`;
+}
+function Property({db, propId, back, cash, setFin, saveMortgage, verifyMortgageYear, saveRentStatus, updateUnit, archiveProperty, updateMoneyFlow, openUpload}){
   const p=db.properties.find(x=>x.id===propId)||db.properties[0];
   const txns=db.transactions.filter(t=>t.propertyId===p.id);
   const flow=p.moneyFlow||{};
   const netNote=flow.rentChannel==='pm'&&flow.pmNet&&!flow.pmStatement;
-  const f=propFinancials(p,cash);
-  const pill=(on)=>({padding:'6px 14px',border:'none',borderRadius:99,fontSize:12,fontWeight:on?700:600,background:on?'#fff':'transparent',color:on?C.green:C.mute,boxShadow:on?'0 1px 3px rgba(25,26,28,.12)':'none'});
+  const f=propFinancials(p,false); // stat cards are always tax-view; the chart below is where cash/tax gets explored
+  const through=booksThroughForProperty(db,p);
+  const age=daysAgo(through);
+  const scopeNote=p.heldBy==='corp'
+    ? `Held through ${p.corpName||'your corporation'} · files on your T2 via GIFI`
+    : `Held personally${p.ownPct<100?' · '+p.ownPct+'% share':''} · files on your T1 via Form T776`;
   return html`<${Fragment}>
-    <div style=${{display:'flex',justifyContent:'space-between',alignItems:'flex-start'}}>
+    <div style=${{display:'flex',justifyContent:'space-between',alignItems:'flex-start',flexWrap:'wrap',gap:10}}>
       <div>
         <div style=${{fontSize:13,color:C.faint,marginBottom:4}}><a href="#" onClick=${e=>{e.preventDefault();back()}} style=${{color:C.faint,textDecoration:'none'}}>Portfolio</a> / Property</div>
-        <div style=${{fontSize:24,fontWeight:700}}>${p.name}</div>
-        <div style=${{color:C.mute,fontSize:14,marginBottom:8}}>${p.city}</div>
+        <div style=${{display:'flex',alignItems:'center',gap:10,flexWrap:'wrap'}}>
+          <div style=${{fontSize:24,fontWeight:700}}>${p.name}</div>
+          <${Chip} tone=${p.heldBy==='corp'?'blue':'green'}>${p.heldBy==='corp'?(p.corpName||'Corporate'):'Personal'}</${Chip}>
+        </div>
+        <div style=${{color:C.mute,fontSize:13.5,marginTop:2}}>${scopeNote}</div>
       </div>
-      <div style=${{display:'flex',gap:4,background:C.cream,borderRadius:99,padding:3}}>
-        <button onClick=${()=>setFin('tax')} style=${pill(!cash)}>Tax view</button>
-        <button onClick=${()=>setFin('cash')} style=${pill(cash)}>Cash view</button>
-      </div>
+      <${Btn} kind="ghost" onClick=${()=>archiveProperty(p.id, !p.archived)}>${p.archived?'Unarchive':'Archive (sold)'}</${Btn}>
     </div>
-    <div style=${{display:'flex',gap:6,flexWrap:'wrap',marginBottom:16}}>
-      <${Chip} tone=${p.heldBy==='corp'?'blue':'green'}>${p.heldBy==='corp'?(p.corpName||'Corporation'):'Held personally'} · ${p.ownPct}%</${Chip}>
+
+    <div style=${{display:'flex',gap:6,flexWrap:'wrap',margin:'12px 0 16px'}}>
       ${(p.coOwners||[]).map((co,i)=>html`<${Chip} key=${i} tone="neutral">${co.name} · ${co.pct}%</${Chip}>`)}
       <${Chip}>${flow.rentChannel==='pm'?'Manager: '+(flow.pmName||'PM')+(flow.pmNet?' (net)':' (gross)'):flow.rentChannel==='processor'?'Payment service':'Direct rent'}</${Chip}>
       ${p.taxInMortgage && html`<${Chip} tone="amber">Property tax paid through mortgage</${Chip}>`}
@@ -1418,18 +1817,25 @@ function Property({db, propId, back, cash, setFin, saveMortgage}){
       <b>These figures are net of your property manager's fees and expenses.</b> Your bank only shows the lump sum they forward you, so your gross rent and your deductible expenses are both understated. Ask your manager for an owner statement (Excel or CSV) and import it to see the full picture.
     </div>`}
 
-    <div style=${{display:'flex',gap:14,marginBottom:20}}>
-      ${[['Income (YTD)',money(f.income),C.green],[cash?'Cash out':'Expenses',money(f.exp),C.ink],['Net',money(f.net),C.green]].map(([l,v,c])=>html`
-        <div key=${l} style=${{flex:1,background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'14px 18px'}}>
+    <div style=${{display:'flex',gap:14,marginBottom:20,flexWrap:'wrap'}}>
+      ${[['Income YTD',money(f.income),C.green],['Expenses YTD',money(f.exp),C.ink],['Net YTD (tax view)',money(f.net),C.green]].map(([l,v,c])=>html`
+        <div key=${l} style=${{flex:'1 1 160px',background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'14px 18px'}}>
           <div style=${{fontSize:12,color:C.mute}}>${l}</div><div style=${{fontSize:20,fontWeight:700,color:c}}>${v}</div></div>`)}
+      <div style=${{flex:'1 1 160px',background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'14px 18px'}}>
+        <div style=${{fontSize:12,color:C.mute}}>Books current through</div>
+        <div style=${{fontSize:16,fontWeight:700}}>${through?dISO(through):'No data yet'}</div>
+        ${age!=null && html`<div style=${{fontSize:11.5,color:C.faint}}>${age} day${age===1?'':'s'} old</div>`}
+      </div>
     </div>
 
-    ${p.hasMortgage && html`<${MortgageCard} p=${p} onSave=${details=>saveMortgage(p.id, details)}/>`}
+    <${MonthlyChart} p=${p} db=${db} cash=${cash} onToggle=${setFin}/>
+    <${RentRollSection} p=${p} db=${db} saveRentStatus=${saveRentStatus} updateUnit=${updateUnit}/>
 
-    <div style=${{background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'18px 22px',marginBottom:16}}>
-      <div style=${{fontSize:15,fontWeight:700,marginBottom:10}}>Units</div>
-      ${p.units.map((u,i)=>html`<div key=${i} style=${{display:'flex',justifyContent:'space-between',padding:'7px 0',borderBottom:i<p.units.length-1?'1px solid '+C.cream:'none',fontSize:14}}>
-        <span>${u.name}</span><span style=${{fontWeight:600}}>${u.rent?'$'+u.rent.toLocaleString('en-CA')+'/mo':'—'}</span></div>`)}
+    ${p.hasMortgage && html`<${MortgageCard} p=${p} onSave=${details=>saveMortgage(p.id, details)} onVerify=${(year,i,pr)=>verifyMortgageYear(p.id,year,i,pr)}/>`}
+
+    <div style=${{display:'grid',gridTemplateColumns:'1fr 1fr',gap:16,marginBottom:16}}>
+      <${StatementSourcesCard} db=${db} p=${p} openUpload=${openUpload}/>
+      <${RentArrivesCard} p=${p} updateMoneyFlow=${updateMoneyFlow}/>
     </div>
 
     <div style=${{background:'#fff',border:'1px solid '+C.line,borderRadius:14,padding:'18px 22px'}}>
