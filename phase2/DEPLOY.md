@@ -19,6 +19,10 @@ for you. Here's exactly what to do:
 ## 1. Create the backend
 
 1. Go to [script.google.com](https://script.google.com) → **New project**.
+   (You do **not** need to create a Google Sheet first — this is a standalone
+   script, not one attached to a Sheet via Extensions. The code creates its
+   own backing spreadsheet automatically the first time it runs and remembers
+   its ID in Script Properties, so there's nothing to set up by hand.)
 2. Delete the placeholder code, paste in the contents of `phase2/Code.gs`
    from this repo.
 3. **Project Settings** (gear icon) → **Script Properties** → add:
@@ -35,9 +39,13 @@ for you. Here's exactly what to do:
 
 ## 2. What's already handled
 
-The sheets (`Users`, `MagicLinks`, `Sessions`, `Books`) are created
-automatically the first time the script runs — nothing to set up in the
-spreadsheet by hand.
+The spreadsheet itself, and the sheets inside it (`Users`, `MagicLinks`,
+`Sessions`, `Books`), are created automatically the first time the script
+runs — nothing to set up by hand. You'll see a new Script Property called
+`SHEET_ID` appear after the first real request; that's the spreadsheet it
+created for itself. (If you want to look at the data directly, open
+[Google Sheets](https://sheets.google.com) and you'll find it there, named
+"Rentbooks Data".)
 
 ## 3. Status: wired in
 

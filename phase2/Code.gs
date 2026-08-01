@@ -24,8 +24,24 @@ var SESSION_TTL_DAYS = 30;
 
 function getProp_(key){ return PropertiesService.getScriptProperties().getProperty(key); }
 
+function getSpreadsheet_(){
+  // Works whether the script is bound to a Sheet (Extensions > Apps Script) or
+  // standalone (script.google.com > New project). getActiveSpreadsheet() only
+  // works in the bound case; a standalone script has no active spreadsheet, so
+  // it either returns null or throws depending on context — fall through either
+  // way to a spreadsheet we create once and remember by ID.
+  try{
+    var bound = SpreadsheetApp.getActiveSpreadsheet();
+    if(bound) return bound;
+  }catch(ex){}
+  var id = getProp_('SHEET_ID');
+  if(id) return SpreadsheetApp.openById(id);
+  var created = SpreadsheetApp.create('Rentbooks Data');
+  PropertiesService.getScriptProperties().setProperty('SHEET_ID', created.getId());
+  return created;
+}
 function sheet_(name, headers){
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = getSpreadsheet_();
   var sh = ss.getSheetByName(name);
   if(!sh){ sh = ss.insertSheet(name); sh.appendRow(headers); }
   return sh;
